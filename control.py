@@ -100,6 +100,7 @@ class ControlLoop:
         self._backoff_s = 0
         self._blocked_until = None   # ticks_ms deadline while backing off
 
+        self._stop_acks = {}         # type -> emergency stop id the backend wants answered
         self._next_report_ms = time.ticks_ms()   # earliest time to (re)try acknowledgements
         self._warned_no_id = set()               # types already warned about (no backend id yet)
 
@@ -253,6 +254,7 @@ class ControlLoop:
         desired = {}
         stops = set()
         present = set()
+        self._stop_acks = {}
 
         for item in raw_actuators:
             if not isinstance(item, dict):
@@ -265,6 +267,10 @@ class ControlLoop:
                 continue
 
             present.add(actuator_type)
+
+            stop_id = item.get("emergency_stop_id")
+            if stop_id:
+                self._stop_acks[actuator_type] = stop_id
 
             # stop is momentary and overrides on/off this cycle
             if item.get("pending_command") == "stop":
@@ -302,6 +308,22 @@ class ControlLoop:
         ]
         commands += [{"actuator_id": t, "action": "stop"} for t in stops]
         return commands
+
+    def queue_stop_acks(self, failed=None):
+        """
+        Answer an emergency stop after the commands ran, even if nothing
+        changed. reported_state is what the relay is commanded to now (there
+        is no feedback wiring). `failed` maps type -> error text.
+        """
+        for actuator_type, stop_id in self._stop_acks.items():
+            channel = self.actuators.relays.get(actuator_type)
+            if channel is None:
+                continue
+            config.PENDING_STATE_REPORTS[actuator_type] = {
+                "reported_state": bool(channel.is_on()),
+                "error": (failed or {}).get(actuator_type),
+                "emergency_stop_id": stop_id,
+            }
 
     # ---------------------------------------------------------
     # Reported-state acknowledgements
@@ -357,11 +379,14 @@ class ControlLoop:
             self._warned_no_id.discard(actuator_type)
 
             url = REPORTED_STATE_URL + "/" + str(actuator_id) + "/reported-state"
-            body = ujson.dumps({
+            payload = {
                 "device_id": numeric_id,
                 "reported_state": report["reported_state"],
                 "error": report["error"],
-            })
+            }
+            if report.get("emergency_stop_id"):
+                payload["emergency_stop_id"] = report["emergency_stop_id"]
+            body = ujson.dumps(payload)
 
             resp = None
             try:
@@ -482,10 +507,15 @@ class ControlLoop:
             self._last_status_poll = now
 
             commands = self.poll_status()
+            failed = {}
             for command in commands:
                 success, message = self.actuators.execute(command)
+                if not success:
+                    failed[command.get("actuator_id")] = message
                 if message is not None:
                     print("[control] executed", command, "->", success, message)
+            if commands:
+                self.queue_stop_acks(failed)
 
         # Acknowledge whatever the hardware just did (cheap no-op when
         # nothing is queued; self-throttled after a failure).

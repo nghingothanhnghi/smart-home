@@ -45,6 +45,7 @@ NTP_RETRY_S = 300
 MIN_VALID_YEAR = 2024
 WIFI_BACKOFF_S = getattr(config, "WIFI_RETRY_BACKOFF_S", (2, 5, 10, 20, 30))
 SCHEMA = 2
+STOP_FILE = getattr(config, "STOP_FILE", "estop.flag")
 
 _DAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
 
@@ -166,7 +167,9 @@ class Scheduler:
         self._latched = set()        # channels tripped by the safety sweep
         self._was_offline = None
         self._warned = set()
+        self.stopped = False         # emergency stop: hold everything off, online or not
         self.load()
+        self._load_stop()
 
     # ---- persistence -------------------------------------------------
     def load(self):
@@ -201,6 +204,55 @@ class Scheduler:
         except Exception as e:
             print("[sched] save failed:", e)
 
+    # ---- emergency stop ---------------------------------------------
+    def _load_stop(self):
+        try:
+            os.stat(STOP_FILE)
+        except OSError:
+            return
+        print("[sched] emergency stop was active before restart, holding")
+        self._enter_stop()
+
+    def _enter_stop(self):
+        self.stopped = True
+        config.EMERGENCY_STOPPED = True
+        self._halt_all()
+
+    def _halt_all(self):
+        for typ, ch in self.actuators.relays.channels.items():
+            try:
+                if ch.hardware == "door":
+                    ch.stop()               # halt, never drive it closed
+                else:
+                    ch.off()
+            except Exception as e:
+                print("[sched] emergency stop failed for", typ, e)
+
+    def set_stopped(self, stopped):
+        if stopped == self.stopped:
+            return
+        if stopped:
+            print("[sched] EMERGENCY STOP")
+            self._enter_stop()
+            try:
+                with open(STOP_FILE, "w") as f:
+                    f.write("1")
+            except Exception as e:
+                print("[sched] could not save stop flag:", e)
+        else:
+            print("[sched] emergency stop released")
+            self.stopped = False
+            config.EMERGENCY_STOPPED = False
+            try:
+                os.remove(STOP_FILE)
+            except OSError:
+                pass
+
+    def _follow_stop(self, data):
+        # Only a response that has the key says anything (older backends omit it)
+        if isinstance(data, dict) and "emergency_stop" in data:
+            self.set_stopped(bool(data["emergency_stop"]))
+
     def set_schedule(self, sched):
         self.sched = sched
         self._save(sched)
@@ -231,6 +283,7 @@ class Scheduler:
         data = self._fetch_config()
         if data is None:
             return False
+        self._follow_stop(data)
         sched = compact_from_config(data, self.actuators.resolve_actuator_type)
         del data
         gc.collect()
@@ -244,6 +297,7 @@ class Scheduler:
     def on_status(self, entry):
         """control.poll_status() calls this: backend is alive and commanding."""
         self._ok_ms = time.ticks_ms()
+        self._follow_stop(entry)
 
     def latch(self, tripped):
         for t in tripped or ():
@@ -273,7 +327,7 @@ class Scheduler:
         if off != self._was_offline:
             self._was_offline = off
             print("[sched] mode ->", "OFFLINE (schedule drives)" if off else "ONLINE (backend drives)")
-        if not off or self.sched is None:
+        if self.stopped or not off or self.sched is None:
             return
         if not self.time_valid():
             self._warn_once("time", "clock not set yet (no NTP) - holding, not executing")

@@ -331,7 +331,10 @@ class RelayManager:
 
     def all_off(self):
         for ch in self.channels.values():
-            ch.off()
+            if ch.hardware == "door" and getattr(config, "EMERGENCY_STOPPED", False):
+                ch.stop()   # off() would drive it closed
+            else:
+                ch.off()
 
     # ---- safety sweep ----
     def safety_sweep(self):
